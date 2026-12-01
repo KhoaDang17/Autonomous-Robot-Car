@@ -4,40 +4,37 @@
 #include <Arduino.h>
 #include "ESP32PinConfig.h"
 
-// Distance measurements (cm) from the 3 front trapezoid (/-\) HC-SR04 sensors:
-//   - left_cm   : Sensor 0 at -60 deg (TRIG=3,  ECHO=2)
-//   - center_cm : Sensor 1 at   0 deg (TRIG=18, ECHO=6)
-//   - right_cm  : Sensor 2 at +60 deg (TRIG=19, ECHO=20)
+// Non-blocking, interrupt-driven distance measurements from the 3 front
+// trapezoid (/-\) HC-SR04 sensors:
+//   - index 0 (Left)   : -60 deg (TRIG=3,  ECHO=2)
+//   - index 1 (Center) :   0 deg (TRIG=18, ECHO=6)
+//   - index 2 (Right)  : +60 deg (TRIG=19, ECHO=20)
 struct UltrasonicArrayData {
-    float left_cm;
-    float center_cm;
-    float right_cm;
+    float         left_cm;
+    float         center_cm;
+    float         right_cm;
+    float         dist_mm[NUM_ULTRASONIC_SENSORS];         // Filtered distance (mm)
+    unsigned long last_update_ms[NUM_ULTRASONIC_SENSORS];  // millis() of last completed echo/timeout
+    bool          fresh[NUM_ULTRASONIC_SENSORS];           // True if updated within ULTRASONIC_FRESH_MAX_AGE_MS
+    bool          emergency_close;                         // Direct safety bypass flag (< D_EMERGENCY_MM)
 };
 
-// Configure TRIG_PINS as OUTPUT and ECHO_PINS as INPUT for all 3 sensors,
-// and clear the median filter history.
+// Configure TRIG/ECHO pins, attach CHANGE interrupts (IRAM_ATTR) on all 3 ECHO
+// pins, and reset the 3-sample median filter buffers. NEVER uses pulseIn().
 void initUltrasonicSensors();
 
-// Reset the sliding median filter buffers (call after rotating to flush stale data).
+// Reset sliding median filter history and freshness flags (e.g., after rotating).
 void resetUltrasonicFilter();
 
-// Trigger one sensor by index (US_LEFT_IDX, US_CENTER_IDX, US_RIGHT_IDX)
-// and return raw radial distance in cm (returns MAX_VALID_DISTANCE_CM on timeout).
-float readSingleUltrasonicCm(uint8_t sensor_index);
+// Non-blocking round-robin scheduler (35 ms inter-ping spacing, L -> R -> C).
+// Call frequently (e.g., every 10 ms from controlTask) to process completed ISR
+// echo captures, enforce echo timeouts, and trigger the next sensor.
+void updateUltrasonicSensors();
 
-// Sequentially read Left, Center, and Right sensors (raw readings) with a short
-// cross-talk pause between pings.
-UltrasonicArrayData readAllUltrasonicSensors();
+// Return the latest denoised & timestamp-checked ultrasonic snapshot (thread-safe).
+UltrasonicArrayData getUltrasonicData();
 
-// Read all 3 sensors, push into a 3-sample sliding median filter per channel,
-// and return denoised distances (rejects single-frame echo spikes).
-UltrasonicArrayData readFilteredUltrasonicSensors();
-
-// Take `samples` consecutive full scans to populate a fresh median snapshot
-// (useful right after stopping or finishing a turn).
-UltrasonicArrayData scanFreshUltrasonicSensors(uint8_t samples = ULTRASONIC_MEDIAN_WINDOW);
-
-// Return true if distance_cm is valid (> 0) and closer than threshold_cm.
+// Convenience wrapper: returns true if distance_cm is valid (> 0) and < threshold_cm.
 bool isObstacleDetected(float distance_cm, float threshold_cm = SAFE_FRONT_DISTANCE_CM);
 
 // Project radial distance from sensor_index onto robot-frame 2D coordinates (cm):
