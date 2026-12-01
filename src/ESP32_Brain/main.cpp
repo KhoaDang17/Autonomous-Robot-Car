@@ -51,6 +51,8 @@ static void printTelemetry(const NavDebugSnapshot& nav) {
         Serial.print(drv.driver_mode);
         Serial.print(",rx=");
         Serial.print(drv.rx_count);
+        Serial.print(",raw=");
+        Serial.print(drv.raw_bytes);
         Serial.print(')');
     } else {
         Serial.print("NO_RX");
@@ -83,8 +85,8 @@ void setup() {
     Serial.println("  FireBeetle 2 ESP32-C6 Autonomous Brain (3x HC-SR04 /-\\)   ");
     Serial.println("============================================================");
     Serial.println("Sensors (TRIG,ECHO): L=(3,2) -60deg | C=(18,6) 0deg | R=(19,20) +60deg");
-    Serial.println("Arduino UART0      : RX=GPIO4 (Uno TX) | TX=GPIO5 (Uno RX) @ 38400");
-    Serial.println("RPLiDAR UART1      : Reserved RX=GPIO17 | TX=GPIO16 @ 460800");
+    Serial.println("Arduino UART1      : RX=GPIO4 (Uno D4 TX) | TX=GPIO5 (Uno D7 RX) @ 19200");
+    Serial.println("RPLiDAR UART0      : Reserved RX=GPIO17 | TX=GPIO16 @ 460800");
     Serial.println("USB Debug Keys     : [p]=Pause/Resume  [s]=Stop  [g]=Go  [z]=ZeroYaw");
 
     initUltrasonicSensors();

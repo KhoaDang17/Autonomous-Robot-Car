@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <SoftwareSerial.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -231,14 +232,16 @@ static void runSerialLoop() {
 #endif
 
 // ============================================================================
-// MODE 4: ESP32-C6 UART BRIDGE (NON-BLOCKING 100 HZ MOTION + IMU CONTROLLER)
+// MODE 4: ESP32-C6 SOFTWARESERIAL BRIDGE (D7 RX / D4 TX, NON-BLOCKING 100 HZ)
 // ============================================================================
 #if ACTIVE_RUN_MODE == MODE_UART_CONTROL
-static char          uart_buf[48];
-static size_t        uart_len       = 0;
-static unsigned long last_cmd_ms    = 0;
-static unsigned long last_status_ms = 0;
-static unsigned long uart_rx_count  = 0;
+static SoftwareSerial espSerial(UNO_ESP_RX_PIN, UNO_ESP_TX_PIN);
+static char           uart_buf[48];
+static size_t         uart_len       = 0;
+static unsigned long  last_cmd_ms    = 0;
+static unsigned long  last_status_ms = 0;
+static unsigned long  uart_rx_count  = 0;
+static unsigned long  uart_raw_bytes = 0;
 
 static char modeToChar(CarControlMode mode) {
     switch (mode) {
@@ -254,19 +257,21 @@ static char modeToChar(CarControlMode mode) {
 }
 
 static void sendStatusLine(const CarControlStatus& st) {
-    Serial.print(F("ST,"));
-    Serial.print(modeToChar(st.mode));
-    Serial.print(',');
-    Serial.print(st.yaw_deg, 1);
-    Serial.print(',');
-    Serial.print(st.imu_ready ? 1 : 0);
-    Serial.print(',');
-    Serial.println(uart_rx_count);
+    espSerial.print(F("ST,"));
+    espSerial.print(modeToChar(st.mode));
+    espSerial.print(',');
+    espSerial.print(st.yaw_deg, 1);
+    espSerial.print(',');
+    espSerial.print(st.imu_ready ? 1 : 0);
+    espSerial.print(',');
+    espSerial.print(uart_rx_count);
+    espSerial.print(',');
+    espSerial.println(uart_raw_bytes);
 }
 
 static void sendRotateDoneLine(float yaw_deg) {
-    Serial.print(F("DONE,R,"));
-    Serial.println(yaw_deg, 1);
+    espSerial.print(F("DONE,R,"));
+    espSerial.println(yaw_deg, 1);
 }
 
 static void handleUartPacket(char* line) {
@@ -318,9 +323,10 @@ static void handleUartPacket(char* line) {
 }
 
 static void runUartControlLoop() {
-    // 1. Drain incoming UART commands from ESP32-C6 without blocking
-    while (Serial.available() > 0) {
-        char ch = static_cast<char>(Serial.read());
+    // 1. Drain incoming SoftwareSerial commands from ESP32-C6 without blocking
+    while (espSerial.available() > 0) {
+        char ch = static_cast<char>(espSerial.read());
+        uart_raw_bytes++;
         if (ch == '\n' || ch == '\r') {
             if (uart_len > 0) {
                 uart_buf[uart_len] = '\0';
@@ -330,7 +336,6 @@ static void runUartControlLoop() {
         } else if (uart_len < sizeof(uart_buf) - 1) {
             uart_buf[uart_len++] = ch;
         } else {
-            // Buffer overflow on malformed line -> drop safely
             uart_len = 0;
         }
     }
@@ -350,9 +355,9 @@ static void runUartControlLoop() {
         last_status_ms = millis();
     }
 
-    // 4. Periodic 10 Hz status telemetry back to ESP32-C6
+    // 4. Periodic 5 Hz status telemetry back to ESP32-C6 when RX is idle
     unsigned long now_ms = millis();
-    if (now_ms - last_status_ms >= UART_STATUS_PERIOD_MS) {
+    if (espSerial.available() == 0 && (now_ms - last_status_ms >= UART_STATUS_PERIOD_MS)) {
         last_status_ms = now_ms;
         sendStatusLine(st);
     }
@@ -363,22 +368,31 @@ static void runUartControlLoop() {
 // ARDUINO SETUP & LOOP
 // ============================================================================
 void setup() {
-    Serial.begin(INTER_MCU_UART_BAUD);
+    Serial.begin(ARDUINO_SERIAL_BAUD);
 
 #if ACTIVE_RUN_MODE == MODE_UART_CONTROL
-    // Initialize STC8 motor driver + Grove IMU 9-DOF (takes ~2.5s stationary gyro calib)
+    Serial.println(F("=================================================="));
+    Serial.println(F("  Arduino Uno Driver (ESP32 Link on D7 RX / D4 TX)"));
+    Serial.println(F("=================================================="));
+    Serial.println(F("Calibrating STC8 + Grove IMU (~2.5s)..."));
+
     initCarMotion();
     cancelMotion();
 
-    // Flush any noise received during boot/calibration and announce readiness
-    while (Serial.available() > 0) {
-        Serial.read();
+    espSerial.begin(INTER_MCU_UART_BAUD);
+    espSerial.listen();
+    while (espSerial.available() > 0) {
+        espSerial.read();
     }
     last_cmd_ms    = millis();
     last_status_ms = millis();
 
-    Serial.print(F("RDY,"));
-    Serial.println(isCarImuReady() ? 1 : 0);
+    espSerial.print(F("RDY,"));
+    espSerial.println(isCarImuReady() ? 1 : 0);
+
+    Serial.print(F("Ready! IMU="));
+    Serial.print(isCarImuReady() ? F("YES") : F("NO"));
+    Serial.println(F(" | ESP32 SoftwareSerial @ 19200 bps (D7=RX, D4=TX)"));
 #else
     Serial.println(F("=================================================="));
     Serial.println(F("  Arduino Uno Mecanum Car + Grove IMU 9-DOF       "));

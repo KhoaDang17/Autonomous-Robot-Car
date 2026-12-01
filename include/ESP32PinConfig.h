@@ -10,14 +10,14 @@
 // USB-C CDC Serial Monitor for PC debugging
 #define DEBUG_SERIAL_BAUD        115200UL
 
-// UART0 -> Arduino Uno Motor & IMU Driver
-// Wiring: Arduino RX (D0) <- ESP32 GPIO 5 (TX)
-//         Arduino TX (D1) -> ESP32 GPIO 4 (RX) [via 5V -> 3.3V voltage divider]
+// UART1 (Serial1) -> Arduino Uno Motor & IMU Driver (SoftwareSerial on D7/D4)
+// Wiring: Arduino D7 (RX) <- ESP32 GPIO 5 (TX)  [direct]
+//         Arduino D4 (TX) -> ESP32 GPIO 4 (RX)  [via 5V -> 3.3V voltage divider]
 #define ARDUINO_UART_RX_PIN      4
 #define ARDUINO_UART_TX_PIN      5
-#define ARDUINO_UART_BAUD        38400UL
+#define ARDUINO_UART_BAUD        19200UL
 
-// UART1 -> Reserved for RPLiDAR C1 (Milestone 6)
+// UART0 (Serial0 native pins) -> Reserved for RPLiDAR C1 (Milestone 6)
 // Wiring: RPLiDAR RX <- ESP32 GPIO 16 (TX)
 //         RPLiDAR TX -> ESP32 GPIO 17 (RX)
 #define LIDAR_UART_RX_PIN        17
@@ -70,12 +70,12 @@ const float US_ANGLES_DEG[NUM_ULTRASONIC_SENSORS] = {-60.0f, 0.0f, 60.0f};
 // Hysteresis margin to prevent rapid state oscillation near thresholds
 #define CLEAR_HYSTERESIS_CM          8.0f
 
-// Mecanum PWM speed presets (calibrated around PWM ~100)
-#define NAV_CRUISE_PWM               100     // Normal straight cruise speed
-#define NAV_SLOW_PWM                 75      // Cautious speed when approaching obstacles / corridor
-#define NAV_STRAFE_PWM               95      // Lateral strafe PWM (overcomes Mecanum roller friction)
-#define NAV_ROTATE_PWM               95      // Closed-loop IMU rotation max PWM
-#define NAV_REVERSE_PWM              85      // Controlled backup PWM
+// Mecanum PWM speed presets (gentle indoor autonomous driving)
+#define NAV_CRUISE_PWM               75      // Normal straight cruise speed
+#define NAV_SLOW_PWM                 60      // Cautious speed when approaching obstacles / corridor
+#define NAV_STRAFE_PWM               80      // Lateral strafe PWM (overcomes Mecanum roller friction)
+#define NAV_ROTATE_PWM               78      // Closed-loop IMU rotation max PWM (> ROTATE_MIN_PWM=55)
+#define NAV_REVERSE_PWM              68      // Controlled backup PWM
 
 // Closed-loop turn angles (degrees)
 #define NAV_TURN_SMALL_DEG           45.0f   // Standard turn when chosen side is wide open

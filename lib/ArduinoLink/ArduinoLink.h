@@ -12,11 +12,12 @@ struct ArduinoTelemetry {
     char          driver_mode;    // DRIVER_MODE_IDLE ('I'), VELOCITY ('V'), ROTATING ('R')
     float         yaw_deg;        // Latest fused IMU yaw reported by Uno (deg)
     unsigned long rx_count;       // Total valid commands Arduino Uno has received from ESP32
+    unsigned long raw_bytes;      // Total raw UART bytes seen on Uno RX (0 = wire/pin issue)
     unsigned long last_rx_ms;     // millis() of most recent valid packet from Uno
 };
 
-// Initialize UART0 on ESP32-C6 (RX=GPIO 4, TX=GPIO 5) at 115200 bps.
-// Keeps UART1 (Serial1 on RX=17, TX=16) free for RPLiDAR C1.
+// Initialize UART1 (Serial1) on ESP32-C6 (RX=GPIO 4, TX=GPIO 5) at 115200 bps.
+// Keeps UART0 (Serial0 native RX=17, TX=16) free for RPLiDAR C1.
 void initArduinoLink();
 
 // Non-blocking parser for telemetry lines arriving from Arduino Uno.
