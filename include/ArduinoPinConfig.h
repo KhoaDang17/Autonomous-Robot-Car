@@ -6,31 +6,63 @@
 // ============================================================================
 // 1. SERIAL MONITOR CONFIGURATION (ARDUINO UNO)
 // ============================================================================
-#define ARDUINO_SERIAL_BAUD 115200
+#define ARDUINO_SERIAL_BAUD      115200
 
 // ============================================================================
 // 2. STC8 MOTOR DRIVER SHIELD (SOFTWARE I2C)
 // ============================================================================
-#define CAR_I2C_SDA_PIN 3  // Software I2C Data pin (D3)
-#define CAR_I2C_SCL_PIN 5  // Software I2C Clock pin (D5)
+#define CAR_I2C_SDA_PIN          3      // Software I2C Data pin (D3)
+#define CAR_I2C_SCL_PIN          5      // Software I2C Clock pin (D5)
 
 // ============================================================================
-// 3. OPEN-LOOP MOTION CALIBRATION CONSTANTS (NO ENCODERS)
+// 3. OPEN-LOOP DISTANCE CALIBRATION CONSTANTS (NO ENCODERS)
 // ============================================================================
-// Because this chassis has no wheel encoders, distance (cm) and rotation angle
-// (deg) are converted into an estimated motor run duration (ms).
-//
-// How to calibrate on your floor surface:
-//   1. Run a 1000 ms move at CALIBRATION_REF_PWM (e.g., PWM = 100).
-//   2. Measure the actual distance moved with a ruler (cm) or angle turned
-//      with a protractor (deg) during that 1.0 second interval.
-//   3. Update FORWARD_SPEED_CM_PER_SEC, STRAFE_SPEED_CM_PER_SEC, and
-//      ROTATE_SPEED_DEG_PER_SEC below with those measured values.
+// Linear/strafe distances (cm) are converted to motor run durations (ms) using
+// reference speeds measured at CALIBRATION_REF_PWM while IMU holds heading.
 #define CALIBRATION_REF_PWM      100
 #define MOTOR_PWM_DEADZONE       25
 
 #define FORWARD_SPEED_CM_PER_SEC 25.0f  // Forward/backward speed (cm/s) at CALIBRATION_REF_PWM
 #define STRAFE_SPEED_CM_PER_SEC  20.0f  // Left/right strafe speed (cm/s) at CALIBRATION_REF_PWM
-#define ROTATE_SPEED_DEG_PER_SEC 90.0f  // In-place rotation speed (deg/s) at CALIBRATION_REF_PWM
+#define ROTATE_SPEED_DEG_PER_SEC 90.0f  // Open-loop fallback rotation speed (deg/s)
+
+// ============================================================================
+// 4. GROVE IMU 9-DOF (ICM20600 + AK09918 ON UNO HARDWARE I2C: A4 SDA / A5 SCL)
+// ============================================================================
+#define IMU_USE_MAGNETOMETER     1      // 1 = fuse AK09918 compass to stop long-term drift
+#define MAG_CALIBRATED           0      // Set to 1 AFTER running MODE_IMU_CALIBRATE and pasting values below
+
+// Sign convention: +yaw and +gyro_z must be Counter-Clockwise (turning LEFT).
+// If rotating the car left by hand decreases gyro_z or mag_yaw, flip the sign to -1.0f.
+#define IMU_GYRO_Z_SIGN          1.0f
+#define IMU_MAG_YAW_SIGN         1.0f
+
+#define IMU_GYRO_CALIB_SAMPLES   300    // Stationary samples averaged on boot (~1.5 s)
+#define IMU_GYRO_DEADBAND_DPS    0.3f   // Ignore tiny stationary gyro noise below 0.3 deg/s
+
+// 2D Hard-Iron & Scale calibration values for AK09918 (paste from MODE_IMU_CALIBRATE)
+#define MAG_OFFSET_X_UT          0.0f
+#define MAG_OFFSET_Y_UT          0.0f
+#define MAG_RADIUS_X_UT          40.0f
+#define MAG_RADIUS_Y_UT          40.0f
+#define MAG_REF_FIELD_UT         40.0f
+#define MAG_ANOMALY_RATIO        0.25f  // Reject compass if |B_xy - B_ref| > 25% of B_ref
+
+// Complementary filter weight: 98% short-term Gyro Z + 2% long-term Magnetometer
+#define IMU_COMP_ALPHA           0.98f
+
+// ============================================================================
+// 5. CLOSED-LOOP MOTION CONTROL (100 HZ PD HEADING HOLD & ANGLE ROTATION)
+// ============================================================================
+#define CONTROL_LOOP_PERIOD_US   10000UL // 10 ms = 100 Hz control loop
+#define HEADING_HOLD_KP          3.0f    // Proportional gain for holding straight heading
+#define HEADING_HOLD_KD          0.2f    // Derivative damping gain using Gyro Z rate
+#define HEADING_HOLD_MAX_CORR    60      // Maximum steering omega correction (+/- PWM)
+
+#define ROTATE_KP                2.5f    // Proportional gain for in-place closed-loop turns
+#define ROTATE_MIN_PWM           55      // Minimum PWM needed to overcome static friction
+#define ROTATE_TOLERANCE_DEG     1.5f    // Stop turning within +/- 1.5 degrees of target
+#define ROTATE_SETTLE_TICKS      3       // Require 3 consecutive settled ticks (30 ms)
+#define ROTATE_TIMEOUT_MS        4500UL  // Safety timeout for any single turn
 
 #endif // ARDUINO_PIN_CONFIG_H
