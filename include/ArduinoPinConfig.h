@@ -65,4 +65,10 @@
 #define ROTATE_SETTLE_TICKS      3       // Require 3 consecutive settled ticks (30 ms)
 #define ROTATE_TIMEOUT_MS        4500UL  // Safety timeout for any single turn
 
+// ============================================================================
+// 6. INTER-MCU UART WATCHDOG & TELEMETRY (ESP32-C6 -> ARDUINO UNO)
+// ============================================================================
+#define UART_COMMAND_TIMEOUT_MS  500UL   // Stop motors if ESP32 stops sending velocity commands
+#define UART_STATUS_PERIOD_MS    100UL   // Send ST,<mode>,<yaw>,<imu> telemetry at 10 Hz
+
 #endif // ARDUINO_PIN_CONFIG_H
