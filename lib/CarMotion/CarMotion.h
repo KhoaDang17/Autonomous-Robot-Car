@@ -101,4 +101,49 @@ void rotateRightDeg(float angle_deg, uint8_t pwm);
 /** Rotate counter-clockwise (left) in place by angle_deg (IMU closed-loop if ready), then stop. */
 void rotateLeftDeg(float angle_deg, uint8_t pwm);
 
+// ============================================================================
+// NON-BLOCKING REAL-TIME CONTROL API (FOR ESP32-C6 UART BRIDGE)
+// ============================================================================
+
+enum CarControlMode : uint8_t {
+    CAR_MODE_IDLE          = 0,
+    CAR_MODE_VELOCITY_OPEN = 1,
+    CAR_MODE_VELOCITY_HOLD = 2,
+    CAR_MODE_ROTATING      = 3
+};
+
+struct CarControlStatus {
+    CarControlMode mode;
+    float          yaw_deg;
+    bool           imu_ready;
+    bool           rotate_just_finished;
+};
+
+/**
+ * Command continuous velocity (vx, vy, omega) without blocking loop().
+ * When hold_heading is true and omega == 0 (and IMU is ready), latches the
+ * current heading on entry and runs 100 Hz PD heading hold continuously.
+ */
+void startVelocityDrive(int vx, int vy, int omega, bool hold_heading);
+
+/**
+ * Start a non-blocking closed-loop IMU rotation by delta_deg (+CCW left / -CW right).
+ * Falls back to non-blocking open-loop timed rotation if the IMU is unavailable.
+ */
+void startRotateByDeg(float delta_deg, uint8_t max_pwm,
+                      unsigned long timeout_ms = ROTATE_TIMEOUT_MS);
+
+/** Immediately cancel any active non-blocking command and stop all motors. */
+void cancelMotion();
+
+/**
+ * Must be called repeatedly from Arduino loop().
+ * Advances the 100 Hz IMU filter and executes active velocity heading-hold
+ * or closed-loop rotation controllers without blocking UART reception.
+ */
+CarControlStatus updateCarControlLoop();
+
+/** Read latest controller status snapshot without waiting for the next 100 Hz tick. */
+CarControlStatus getCarControlStatus();
+
 #endif // CAR_MOTION_H

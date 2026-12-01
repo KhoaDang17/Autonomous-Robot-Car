@@ -1,9 +1,11 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <SoftwareSerial.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ArduinoPinConfig.h"
+#include "RobotProtocol.h"
 #include "CarMotion.h"
 #include "ImuHeading.h"
 
@@ -13,13 +15,14 @@
 #define MODE_IMU_CALIBRATE 1  // Motors OFF: spin car 360 deg by hand to get AK09918 min/max
 #define MODE_DEMO_LOOP     2  // Repeats closed-loop demo sequence continuously
 #define MODE_SERIAL_TEST   3  // Interactive Serial Monitor command prompt
+#define MODE_UART_CONTROL  4  // Production mode: ESP32-C6 Brain over UART (D0 RX / D1 TX)
 
 #ifndef ACTIVE_RUN_MODE
-#define ACTIVE_RUN_MODE    MODE_DEMO_LOOP
+#define ACTIVE_RUN_MODE    MODE_UART_CONTROL
 #endif
 
 // ============================================================================
-// DEFAULT TEST PARAMETERS
+// DEFAULT TEST PARAMETERS (FOR MODES 1..3)
 // ============================================================================
 constexpr uint8_t       DEFAULT_TEST_PWM = 100;
 constexpr float         DEMO_DIST_CM     = 30.0f;
@@ -27,6 +30,7 @@ constexpr float         DEMO_ROTATE_DEG  = 90.0f;
 constexpr unsigned long STEP_PAUSE_MS    = 800;
 constexpr unsigned long CYCLE_PAUSE_MS   = 3000;
 
+#if ACTIVE_RUN_MODE != MODE_UART_CONTROL
 static void printImuSnapshot() {
     ImuState st = getImuState();
     Serial.print(F("IMU ready="));
@@ -43,7 +47,6 @@ static void printImuSnapshot() {
     Serial.println(st.mag_clean ? F("YES") : F("NO"));
 }
 
-// Keep the IMU filter running cleanly during idle pauses between moves
 static void pauseWithImuTracking(unsigned long pause_ms) {
     unsigned long start_ms = millis();
     unsigned long prev_us  = micros();
@@ -88,6 +91,7 @@ static void executeDemoCycle() {
     stopCar();
     Serial.println(F("[Demo Cycle] Complete."));
 }
+#endif
 
 // ============================================================================
 // MODE 1: IMU CALIBRATION HELPER (HAND-SPIN 360 DEG)
@@ -228,10 +232,168 @@ static void runSerialLoop() {
 #endif
 
 // ============================================================================
+// MODE 4: ESP32-C6 SOFTWARESERIAL BRIDGE (D7 RX / D4 TX, NON-BLOCKING 100 HZ)
+// ============================================================================
+#if ACTIVE_RUN_MODE == MODE_UART_CONTROL
+static SoftwareSerial espSerial(UNO_ESP_RX_PIN, UNO_ESP_TX_PIN);
+static char           uart_buf[48];
+static size_t         uart_len       = 0;
+static unsigned long  last_cmd_ms    = 0;
+static unsigned long  last_status_ms = 0;
+static unsigned long  uart_rx_count  = 0;
+static unsigned long  uart_raw_bytes = 0;
+
+static char modeToChar(CarControlMode mode) {
+    switch (mode) {
+        case CAR_MODE_VELOCITY_OPEN:
+        case CAR_MODE_VELOCITY_HOLD:
+            return DRIVER_MODE_VELOCITY;
+        case CAR_MODE_ROTATING:
+            return DRIVER_MODE_ROTATING;
+        case CAR_MODE_IDLE:
+        default:
+            return DRIVER_MODE_IDLE;
+    }
+}
+
+static void sendStatusLine(const CarControlStatus& st) {
+    espSerial.print(F("ST,"));
+    espSerial.print(modeToChar(st.mode));
+    espSerial.print(',');
+    espSerial.print(st.yaw_deg, 1);
+    espSerial.print(',');
+    espSerial.print(st.imu_ready ? 1 : 0);
+    espSerial.print(',');
+    espSerial.print(uart_rx_count);
+    espSerial.print(',');
+    espSerial.println(uart_raw_bytes);
+}
+
+static void sendRotateDoneLine(float yaw_deg) {
+    espSerial.print(F("DONE,R,"));
+    espSerial.println(yaw_deg, 1);
+}
+
+static void handleUartPacket(char* line) {
+    char* cmd = strtok(line, ", \t\r\n");
+    if (cmd == nullptr) {
+        return;
+    }
+
+    if (cmd[0] == 'V' && cmd[1] == '\0') {
+        char* s_vx    = strtok(nullptr, ", \t\r\n");
+        char* s_vy    = strtok(nullptr, ", \t\r\n");
+        char* s_omega = strtok(nullptr, ", \t\r\n");
+        char* s_hold  = strtok(nullptr, ", \t\r\n");
+        if (s_vx != nullptr && s_vy != nullptr && s_omega != nullptr) {
+            int  vx    = atoi(s_vx);
+            int  vy    = atoi(s_vy);
+            int  omega = atoi(s_omega);
+            bool hold  = (s_hold != nullptr) ? (atoi(s_hold) != 0) : true;
+            startVelocityDrive(vx, vy, omega, hold);
+            last_cmd_ms = millis();
+            uart_rx_count++;
+        }
+    } else if (cmd[0] == 'R' && cmd[1] == '\0') {
+        char* s_deg = strtok(nullptr, ", \t\r\n");
+        char* s_pwm = strtok(nullptr, ", \t\r\n");
+        if (s_deg != nullptr) {
+            float   delta_deg = static_cast<float>(atof(s_deg));
+            uint8_t pwm       = (s_pwm != nullptr)
+                                    ? static_cast<uint8_t>(constrain(atoi(s_pwm), 0, 255))
+                                    : DEFAULT_TEST_PWM;
+            startRotateByDeg(delta_deg, pwm);
+            last_cmd_ms = millis();
+            uart_rx_count++;
+        }
+    } else if (cmd[0] == 'S' && cmd[1] == '\0') {
+        cancelMotion();
+        last_cmd_ms = millis();
+        uart_rx_count++;
+    } else if (cmd[0] == 'Z' && cmd[1] == '\0') {
+        resetImuYaw(0.0f);
+        last_cmd_ms = millis();
+        uart_rx_count++;
+        sendStatusLine(getCarControlStatus());
+    } else if (cmd[0] == 'H' && cmd[1] == '\0') {
+        last_cmd_ms = millis();
+        uart_rx_count++;
+        sendStatusLine(getCarControlStatus());
+    }
+}
+
+static void runUartControlLoop() {
+    // 1. Drain incoming SoftwareSerial commands from ESP32-C6 without blocking
+    while (espSerial.available() > 0) {
+        char ch = static_cast<char>(espSerial.read());
+        uart_raw_bytes++;
+        if (ch == '\n' || ch == '\r') {
+            if (uart_len > 0) {
+                uart_buf[uart_len] = '\0';
+                handleUartPacket(uart_buf);
+                uart_len = 0;
+            }
+        } else if (uart_len < sizeof(uart_buf) - 1) {
+            uart_buf[uart_len++] = ch;
+        } else {
+            uart_len = 0;
+        }
+    }
+
+    // 2. Safety watchdog: stop velocity driving if ESP32 link goes silent
+    CarControlStatus before = getCarControlStatus();
+    if ((before.mode == CAR_MODE_VELOCITY_OPEN || before.mode == CAR_MODE_VELOCITY_HOLD) &&
+        (millis() - last_cmd_ms > UART_COMMAND_TIMEOUT_MS)) {
+        cancelMotion();
+    }
+
+    // 3. Advance 100 Hz IMU heading hold & closed-loop rotation controller
+    CarControlStatus st = updateCarControlLoop();
+
+    if (st.rotate_just_finished) {
+        sendRotateDoneLine(st.yaw_deg);
+        last_status_ms = millis();
+    }
+
+    // 4. Periodic 5 Hz status telemetry back to ESP32-C6 when RX is idle
+    unsigned long now_ms = millis();
+    if (espSerial.available() == 0 && (now_ms - last_status_ms >= UART_STATUS_PERIOD_MS)) {
+        last_status_ms = now_ms;
+        sendStatusLine(st);
+    }
+}
+#endif
+
+// ============================================================================
 // ARDUINO SETUP & LOOP
 // ============================================================================
 void setup() {
     Serial.begin(ARDUINO_SERIAL_BAUD);
+
+#if ACTIVE_RUN_MODE == MODE_UART_CONTROL
+    Serial.println(F("=================================================="));
+    Serial.println(F("  Arduino Uno Driver (ESP32 Link on D7 RX / D4 TX)"));
+    Serial.println(F("=================================================="));
+    Serial.println(F("Calibrating STC8 + Grove IMU (~2.5s)..."));
+
+    initCarMotion();
+    cancelMotion();
+
+    espSerial.begin(INTER_MCU_UART_BAUD);
+    espSerial.listen();
+    while (espSerial.available() > 0) {
+        espSerial.read();
+    }
+    last_cmd_ms    = millis();
+    last_status_ms = millis();
+
+    espSerial.print(F("RDY,"));
+    espSerial.println(isCarImuReady() ? 1 : 0);
+
+    Serial.print(F("Ready! IMU="));
+    Serial.print(isCarImuReady() ? F("YES") : F("NO"));
+    Serial.println(F(" | ESP32 SoftwareSerial @ 19200 bps (D7=RX, D4=TX)"));
+#else
     Serial.println(F("=================================================="));
     Serial.println(F("  Arduino Uno Mecanum Car + Grove IMU 9-DOF       "));
     Serial.println(F("=================================================="));
@@ -255,6 +417,7 @@ void setup() {
     Serial.println(F("\n[MODE_SERIAL_TEST] Ready for commands."));
     printSerialHelp();
 #endif
+#endif
 }
 
 void loop() {
@@ -266,5 +429,7 @@ void loop() {
     pauseWithImuTracking(CYCLE_PAUSE_MS);
 #elif ACTIVE_RUN_MODE == MODE_SERIAL_TEST
     runSerialLoop();
+#elif ACTIVE_RUN_MODE == MODE_UART_CONTROL
+    runUartControlLoop();
 #endif
 }

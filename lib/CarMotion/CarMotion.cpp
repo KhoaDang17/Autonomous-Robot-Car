@@ -259,3 +259,191 @@ void rotateRightDeg(float angle_deg, uint8_t pwm) {
 void rotateLeftDeg(float angle_deg, uint8_t pwm) {
     rotateByDegClosedLoop(fabsf(angle_deg), pwm);
 }
+
+// ============================================================================
+// NON-BLOCKING REAL-TIME CONTROL STATE MACHINE (100 HZ)
+// ============================================================================
+
+static CarControlMode nb_mode                 = CAR_MODE_IDLE;
+static int            nb_vx                   = 0;
+static int            nb_vy                   = 0;
+static int            nb_omega                = 0;
+static float          nb_target_yaw           = 0.0f;
+static uint8_t        nb_rot_max_pwm          = 0;
+static int            nb_rot_min_pwm          = ROTATE_MIN_PWM;
+static int            nb_rot_settled_ticks    = 0;
+static unsigned long  nb_rot_start_ms         = 0;
+static unsigned long  nb_rot_timeout_ms       = ROTATE_TIMEOUT_MS;
+static unsigned long  nb_rot_open_duration_ms = 0;
+static int            nb_rot_open_omega       = 0;
+static bool           nb_rotate_done_flag     = false;
+static unsigned long  nb_prev_ctrl_us         = 0;
+static bool           nb_ctrl_timer_init      = false;
+
+void cancelMotion() {
+    nb_mode = CAR_MODE_IDLE;
+    nb_vx = 0;
+    nb_vy = 0;
+    nb_omega = 0;
+    nb_rot_settled_ticks = 0;
+    car.Stop();
+}
+
+void startVelocityDrive(int vx, int vy, int omega, bool hold_heading) {
+    vx    = constrain(vx, -255, 255);
+    vy    = constrain(vy, -255, 255);
+    omega = constrain(omega, -255, 255);
+
+    if (vx == 0 && vy == 0 && omega == 0) {
+        cancelMotion();
+        return;
+    }
+
+    nb_vx    = vx;
+    nb_vy    = vy;
+    nb_omega = omega;
+
+    if (hold_heading && omega == 0 && imu_available) {
+        // Latch current IMU heading only when entering heading-hold mode so
+        // continuous speed or strafe adjustments preserve the locked straight line.
+        if (nb_mode != CAR_MODE_VELOCITY_HOLD) {
+            nb_target_yaw = getImuState().yaw_deg;
+            nb_mode = CAR_MODE_VELOCITY_HOLD;
+            driveMecanum(nb_vx, nb_vy, 0);
+        }
+    } else {
+        nb_mode = CAR_MODE_VELOCITY_OPEN;
+        driveMecanum(nb_vx, nb_vy, nb_omega);
+    }
+}
+
+void startRotateByDeg(float delta_deg, uint8_t max_pwm, unsigned long timeout_ms) {
+    if (fabsf(delta_deg) <= ROTATE_TOLERANCE_DEG || max_pwm == 0) {
+        cancelMotion();
+        nb_rotate_done_flag = true;
+        return;
+    }
+
+    nb_rot_max_pwm       = max_pwm;
+    nb_rot_min_pwm       = min(static_cast<int>(ROTATE_MIN_PWM), static_cast<int>(max_pwm));
+    nb_rot_settled_ticks = 0;
+    nb_rot_start_ms      = millis();
+    nb_rot_timeout_ms    = (timeout_ms > 0) ? timeout_ms : ROTATE_TIMEOUT_MS;
+    nb_rotate_done_flag  = false;
+    nb_mode              = CAR_MODE_ROTATING;
+
+    if (imu_available) {
+        nb_target_yaw = wrapAngle180(getImuState().yaw_deg + delta_deg);
+        nb_rot_open_duration_ms = 0;
+        nb_rot_open_omega = 0;
+    } else {
+        nb_rot_open_duration_ms = estimateDurationMs(
+            fabsf(delta_deg), ROTATE_SPEED_DEG_PER_SEC, max_pwm
+        );
+        nb_rot_open_omega = (delta_deg >= 0.0f) ? static_cast<int>(max_pwm)
+                                                : -static_cast<int>(max_pwm);
+        driveMecanum(0, 0, nb_rot_open_omega);
+    }
+}
+
+CarControlStatus getCarControlStatus() {
+    CarControlStatus st;
+    st.mode                 = nb_mode;
+    st.yaw_deg              = getImuState().yaw_deg;
+    st.imu_ready            = imu_available;
+    st.rotate_just_finished = false;
+    return st;
+}
+
+CarControlStatus updateCarControlLoop() {
+    unsigned long now_us = micros();
+    if (!nb_ctrl_timer_init) {
+        nb_prev_ctrl_us    = now_us;
+        nb_ctrl_timer_init = true;
+    }
+
+    CarControlStatus out = getCarControlStatus();
+
+    // Deliver any immediate zero-angle completion flag right away
+    if (nb_rotate_done_flag) {
+        out.rotate_just_finished = true;
+        nb_rotate_done_flag = false;
+    }
+
+    if (now_us - nb_prev_ctrl_us < CONTROL_LOOP_PERIOD_US) {
+        return out;
+    }
+
+    float dt = static_cast<float>(now_us - nb_prev_ctrl_us) * 1e-6f;
+    nb_prev_ctrl_us = now_us;
+    if (dt > 0.05f) {
+        dt = 0.05f; // Guard against large dt spikes after idle gaps
+    }
+
+    ImuState imu = imu_available ? updateImuHeading(dt) : getImuState();
+
+    switch (nb_mode) {
+        case CAR_MODE_IDLE:
+        case CAR_MODE_VELOCITY_OPEN:
+            // Motors are already commanded; keep IMU yaw updated in background.
+            break;
+
+        case CAR_MODE_VELOCITY_HOLD: {
+            if (!imu_available) {
+                driveMecanum(nb_vx, nb_vy, 0);
+                break;
+            }
+            float err = wrapAngle180(nb_target_yaw - imu.yaw_deg);
+            int omega_corr = constrain(
+                static_cast<int>(HEADING_HOLD_KP * err - HEADING_HOLD_KD * imu.gyro_z_dps),
+                -HEADING_HOLD_MAX_CORR,
+                HEADING_HOLD_MAX_CORR
+            );
+            driveMecanum(nb_vx, nb_vy, omega_corr);
+            break;
+        }
+
+        case CAR_MODE_ROTATING: {
+            unsigned long elapsed_ms = millis() - nb_rot_start_ms;
+
+            if (!imu_available) {
+                if (elapsed_ms >= nb_rot_open_duration_ms) {
+                    cancelMotion();
+                    out.rotate_just_finished = true;
+                }
+                break;
+            }
+
+            if (elapsed_ms >= nb_rot_timeout_ms) {
+                cancelMotion();
+                out.rotate_just_finished = true;
+                break;
+            }
+
+            float err = wrapAngle180(nb_target_yaw - imu.yaw_deg);
+            if (fabsf(err) <= ROTATE_TOLERANCE_DEG) {
+                car.Stop();
+                if (++nb_rot_settled_ticks >= ROTATE_SETTLE_TICKS) {
+                    cancelMotion();
+                    out.rotate_just_finished = true;
+                }
+                break;
+            }
+
+            nb_rot_settled_ticks = 0;
+            int mag_pwm = constrain(
+                static_cast<int>(fabsf(err) * ROTATE_KP),
+                nb_rot_min_pwm,
+                static_cast<int>(nb_rot_max_pwm)
+            );
+            int omega = (err > 0.0f) ? mag_pwm : -mag_pwm;
+            driveMecanum(0, 0, omega);
+            break;
+        }
+    }
+
+    out.mode      = nb_mode;
+    out.yaw_deg   = imu.yaw_deg;
+    out.imu_ready = imu_available;
+    return out;
+}

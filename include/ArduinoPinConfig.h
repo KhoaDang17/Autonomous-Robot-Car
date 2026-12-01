@@ -65,4 +65,17 @@
 #define ROTATE_SETTLE_TICKS      3       // Require 3 consecutive settled ticks (30 ms)
 #define ROTATE_TIMEOUT_MS        4500UL  // Safety timeout for any single turn
 
+// ============================================================================
+// 6. INTER-MCU UART LINK (SOFTWARESERIAL D7/D4 <-> ESP32-C6 GPIO 5/4)
+// ============================================================================
+// Wiring (avoids Hardware Serial D0/D1 USB-chip conflict on Arduino Uno):
+//   Arduino Uno D7 (RX) <- ESP32-C6 GPIO 5 (TX)  [direct]
+//   Arduino Uno D4 (TX) -> ESP32-C6 GPIO 4 (RX)  [via 5V -> 3.3V divider]
+//   Arduino Uno GND     -- ESP32-C6 GND
+#define UNO_ESP_RX_PIN           7
+#define UNO_ESP_TX_PIN           4
+
+#define UART_COMMAND_TIMEOUT_MS  600UL   // Stop motors if ESP32 stops sending velocity commands
+#define UART_STATUS_PERIOD_MS    200UL   // Send ST,<mode>,<yaw>,<imu>,<rx>,<raw> at 5 Hz
+
 #endif // ARDUINO_PIN_CONFIG_H
