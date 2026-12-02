@@ -36,11 +36,12 @@
 #define DRIVER_MODE_VELOCITY     'V'
 #define DRIVER_MODE_ROTATING     'R'
 
-// Future Milestone 6 hook: 2D LiDAR (RPLiDAR C1) sector clearances
+// 2D LiDAR (RPLiDAR C1) summary clearances (cm) for quick telemetry & legacy compatibility
 struct LidarSectorData {
     float front_cm;
     float left_cm;
     float right_cm;
+    float rear_cm;
     bool  is_valid;
 };
 
