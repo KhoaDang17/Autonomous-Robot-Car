@@ -16,7 +16,7 @@ An autonomous **4WD Mecanum Robot Car** built with a **Dual-MCU architecture**: 
   - **4WD Mecanum Drivetrain (Software I2C `D3/D5` @ `0x30`):** Keyestudio KS0560 chassis with onboard STC8 motor coprocessor and 4× 58 mm Mecanum wheels.
 
 ### Project Team
-- **Team Members:** Khoa Dang, Mitul Ahammed
+- **Team Members:** Khoa Dang, Jesse, Mitul Ahammed
 - **Supervisor:** Jawad Yasin
 
 ---
