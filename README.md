@@ -33,7 +33,7 @@ Autonomous-Robot-Car/
 ### FireBeetle 2 ESP32-C6 (`src/ESP32_Brain/main.cpp`)
 Chạy tuần tự trong `loop()` (không FreeRTOS, không ngắt ISR):
 1. **`updateLidar()`**: Đọc RPLiDAR C1 (`UART0 @ 460800`) và gom thành **4 hướng**: Trước (`-35°..+35°`), Trái (`-120°..-35°`), Phải (`+35°..+120°`), Sau.
-2. **`updateUltrasonic()`**: Cứ mỗi `35 ms` đọc lần lượt 1 trong 3 cảm biến HC-SR04 bằng `pulseIn(..., 10000)` để tránh nhiễu chéo và không làm tràn bộ đệm LiDAR.
+2. **`updateUltrasonic()`**: Cứ mỗi `35 ms` đọc lần lượt 1 trong 3 cảm biến HC-SR04 bằng `pulseIn(..., 10000)` kết hợp **lọc trung vị 3 mẫu (Median-3)** để chống nhiễu đột biến và không làm tràn bộ đệm LiDAR.
 3. **`updateAvoidance()`**:
    - Trừ khoảng cách từ tâm LiDAR ra mép cản xe (`16 / 12 / 9 / 8 cm`).
    - **Hợp nhất cảm biến** bằng `min(Siêu âm, LiDAR)` (lấy khoảng cách gần hơn cho an toàn).

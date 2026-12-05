@@ -5,7 +5,7 @@
 //   1. updateLidar()        : Đọc RPLiDAR C1 (UART0) -> gom thành 4 hướng
 //                             (Trước / Trái / Phải / Sau).
 //   2. updateUltrasonic()   : Mỗi 35 ms đọc lần lượt 1 trong 3 cảm biến siêu âm
-//                             HC-SR04 bằng pulseIn() timeout ngắn 10 ms.
+//                             HC-SR04 (pulseIn 10 ms) + lọc trung vị 3 mẫu.
 //   3. updateUnoTelemetry() : Đọc góc Yaw từ Arduino Uno (UART1).
 //   4. updateAvoidance()    : Mỗi 50 ms gộp Siêu âm + LiDAR bằng hàm min(),
 //                             dùng if/else chọn hướng đi và gửi lệnh xuống Uno.
@@ -96,8 +96,31 @@ static void updateUnoTelemetry() {
 }
 
 // ----------------------------------------------------------------------------
-// 2. ĐỌC 3 CẢM BIẾN SIÊU ÂM HC-SR04 (MỖI 35 MS ĐỌC 1 CON ĐỂ KHÔNG NHIỄU CHÉO)
+// 2. ĐỌC 3 CẢM BIẾN SIÊU ÂM HC-SR04 (MỖI 35 MS ĐỌC 1 CON + LỌC TRUNG VỊ 3 MẪU)
 // ----------------------------------------------------------------------------
+// Lọc trung vị 3 số (Median-3): sắp xếp 3 số rồi lấy số ở GIỮA để loại bỏ nhiễu đột biến
+static float median3(float a, float b, float c) {
+    if (a > b) { float t = a; a = b; b = t; }
+    if (b > c) { float t = b; b = c; c = t; }
+    if (a > b) { float t = a; a = b; b = t; }
+    return b;
+}
+
+// Lưu 3 lần đo gần nhất của từng cảm biến (0 = Trái, 1 = Giữa, 2 = Phải)
+static float   usHist[3][3] = {
+    {200.0f, 200.0f, 200.0f},
+    {200.0f, 200.0f, 200.0f},
+    {200.0f, 200.0f, 200.0f}
+};
+static uint8_t usHistIdx[3] = {0, 0, 0};
+
+// Ghi mẫu mới vào cửa sổ 3 mẫu rồi trả về giá trị trung vị
+static float filterUltrasonic(uint8_t idx, float newVal) {
+    usHist[idx][usHistIdx[idx]] = newVal;
+    usHistIdx[idx] = (usHistIdx[idx] + 1) % 3;
+    return median3(usHist[idx][0], usHist[idx][1], usHist[idx][2]);
+}
+
 static float pingUltrasonicCm(int trigPin, int echoPin) {
     digitalWrite(trigPin, LOW);
     delayMicroseconds(2);
@@ -121,11 +144,11 @@ static void updateUltrasonic() {
     lastPingMs = millis();
 
     if (sensorIdx == 0) {
-        usLeft   = pingUltrasonicCm(US_LEFT_TRIG, US_LEFT_ECHO);
+        usLeft   = filterUltrasonic(0, pingUltrasonicCm(US_LEFT_TRIG, US_LEFT_ECHO));
     } else if (sensorIdx == 1) {
-        usCenter = pingUltrasonicCm(US_CENTER_TRIG, US_CENTER_ECHO);
+        usCenter = filterUltrasonic(1, pingUltrasonicCm(US_CENTER_TRIG, US_CENTER_ECHO));
     } else {
-        usRight  = pingUltrasonicCm(US_RIGHT_TRIG, US_RIGHT_ECHO);
+        usRight  = filterUltrasonic(2, pingUltrasonicCm(US_RIGHT_TRIG, US_RIGHT_ECHO));
     }
     sensorIdx = (sensorIdx + 1) % 3;
 }
