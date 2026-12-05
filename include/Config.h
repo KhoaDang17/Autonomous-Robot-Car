@@ -1,6 +1,5 @@
 // ============================================================================
 // include/Config.h - Bảng cấu hình chung cho cả ESP32-C6 và Arduino Uno
-// Mọi chân cắm, tốc độ và ngưỡng khoảng cách đều tập trung tại đây để dễ sửa.
 // ============================================================================
 #ifndef CONFIG_H
 #define CONFIG_H
@@ -12,9 +11,7 @@
 //    ESP32 GPIO 5 (TX) -> Uno D7 (RX) [nối thẳng]
 //    ESP32 GPIO 4 (RX) <- Uno D4 (TX) [qua cầu phân áp 5V -> 3.3V]
 // ----------------------------------------------------------------------------
-#define USB_BAUD              115200UL
 #define LINK_BAUD             19200UL
-
 #define ESP_LINK_RX_PIN       4
 #define ESP_LINK_TX_PIN       5
 #define UNO_LINK_RX_PIN       7
