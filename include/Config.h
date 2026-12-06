@@ -46,8 +46,8 @@
 
 // Khoảng cách từ tâm LiDAR ra 4 mép xe (cm) để quy đổi về khoảng cách từ cản xe
 #define LIDAR_OFFSET_FRONT_CM 16.0f
-#define LIDAR_OFFSET_LEFT_CM  12.0f
-#define LIDAR_OFFSET_RIGHT_CM 9.0f
+#define LIDAR_OFFSET_LEFT_CM  10.0f
+#define LIDAR_OFFSET_RIGHT_CM 10.0f
 #define LIDAR_OFFSET_REAR_CM  8.0f
 
 // ----------------------------------------------------------------------------
