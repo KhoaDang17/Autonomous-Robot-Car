@@ -1,55 +1,63 @@
-# Autonomous Robot Car — Simple Version (`SimpleAutonomousDrive`)
+# Autonomous Robot Car: Multisensor Object Detection & Collision Avoidance
 
-Phiên bản **chạy tự hành thuần, gọn nhẹ, dễ hiểu** cho xe robot 4 bánh Mecanum (ESP32-C6 + Arduino Uno + 3x HC-SR04 + RPLiDAR C1 + Grove Gyro IMU).
-
-> Muốn xem lại bản nâng cao (FreeRTOS + ISR + VFH-lite 72 cung), chuyển về nhánh `AutonomousDriveLiDARAndUltrasonic`.
+An autonomous **4WD Mecanum Robot Car** built with a **Dual-MCU architecture**: a **DFRobot FireBeetle 2 ESP32-C6** paired with an **Arduino Uno** (100 Hz Grove 9-DOF IMU closed-loop motion controller + Keyestudio KS0560 STC8 Mecanum motor driver).
 
 ---
 
-## 1. Cấu trúc code (chỉ 3 file chính)
+## 1. Hardware & Team Overview
+
+### Hardware Architecture
+
+- **High-Level Brain:** DFRobot FireBeetle 2 ESP32-C6 (Single-Core RISC-V 160 MHz)
+  - **2D LiDAR (`UART0` @ `460800 bps`):** SLAMTEC RPLiDAR C1 (`RX = GPIO 17`, `TX = GPIO 16`), 360° planar scan at ~10 Hz, height ~260 mm.
+  - **3x Front Trapezoid Ultrasonic Sensors (Non-Blocking ISR):** HC-SR04 Left (`-60°`, `TRIG=3, ECHO=2`), Center (`0°`, `TRIG=18, ECHO=6`), Right (`+60°`, `TRIG=19, ECHO=20`), height ~25 mm.
+  - **Inter-MCU UART Bridge (`UART1` @ `19200 bps`):** ESP32 `GPIO 5 (TX) -> Uno D7 (RX)` direct; `Uno D4 (TX) -> ESP32 GPIO 4 (RX)`.
+- **Low-Level Motion Controller:** Arduino Uno (ATmega328P, 16 MHz)
+  - **9-DOF IMU (Hardware I2C `A4/A5` @ `400 kHz`):** Grove IMU 9-DOF (`ICM20600` Gyro/Accel + `AK09918` Magnetometer) for heading hold and closed-loop rotations.
+  - **4WD Mecanum Drivetrain (Software I2C `D3/D5` @ `0x30`):** Keyestudio KS0560 chassis with onboard STC8 motor coprocessor and 4× 58 mm Mecanum wheels.
+
+### Project Team
+
+- **Team Members:** Khoa Dang, Jesse Määttänen, Mitul Ahammed
+- **Supervisor:** Jawad Yasin
+
+## 2. Repository Structure
 
 ```text
 Autonomous-Robot-Car/
-├── platformio.ini               # Cấu hình build cho ESP32-C6 và Arduino Uno
-├── include/Config.h             # Chân cắm, tốc độ và ngưỡng khoảng cách
-├── lib/MecanumCar_v2/           # Thư viện phần cứng điều khiển mạch STC8 (4 động cơ)
+├── platformio.ini               # PlatformIO config (env:firebeetle2_esp32c6 & env:uno)
+├── include/Config.h             
+├── lib/MecanumCar_v2/           
 └── src/
-    ├── ESP32_Brain/main.cpp     # Bộ não ESP32-C6: 3 siêu âm (Median-3) + LiDAR 4 hướng + if/else
-    └── Arduino_Driver/main.cpp  # Bộ lái Uno: 4 bánh Mecanum + Gyro Z giữ thẳng + Watchdog 600ms
+    ├── ESP32_Brain/main.cpp     
+    └── Arduino_Driver/main.cpp  
 ```
 
 ---
 
-## 2. Nguyên lý hoạt động
+## 3. Operating Principle
 
 ### Arduino Uno (`src/Arduino_Driver/main.cpp`)
-- Nhận lệnh từ ESP32-C6 qua UART (`SoftwareSerial D7/D4 @ 19200`):
-  - `F,<pwm>` / `B,<pwm>` : Tiến / Lùi thẳng (tự giữ hướng bằng Gyro Z)
-  - `L,<pwm>` / `R,<pwm>` : Trượt ngang Trái / Phải (tự giữ hướng bằng Gyro Z)
-  - `TL,<pwm>` / `TR,<pwm>` : Xoay tại chỗ Trái / Phải
-  - `S` : Dừng xe
-- **Watchdog 600 ms**: mất tín hiệu từ ESP32 quá 0.6 giây thì tự động dừng 4 bánh.
+
+- Receives commands from the ESP32-C6 via UART (`SoftwareSerial D7/D4 @ 19200`):
+  - `F,<pwm>` / `B,<pwm>` : Move Forward / Backward straight (with Gyro Z heading hold)
+  - `L,<pwm>` / `R,<pwm>` : Strafe Left / Right (with Gyro Z heading hold)
+  - `TL,<pwm>` / `TR,<pwm>` : Rotate in place Left / Right
+  - `S` : Stop
+- **600 ms Watchdog**: Automatically stops all 4 wheels if no signal is received from the ESP32 for more than 0.6 seconds.
 
 ### FireBeetle 2 ESP32-C6 (`src/ESP32_Brain/main.cpp`)
-Chạy tuần tự trong `loop()`:
-1. **`updateLidar()`**: Đọc RPLiDAR C1 (`UART0 @ 460800`) và gom thành **4 hướng** (`Trước / Trái / Phải / Sau`).
-2. **`updateUltrasonic()`**: Mỗi `35 ms` đọc lần lượt 1 trong 3 cảm biến HC-SR04 bằng `pulseIn(..., 10000)` kết hợp **lọc trung vị 3 mẫu (Median-3)** để chống nhiễu đột biến.
+
+Runs sequentially in `loop()`:
+
+1. **`updateLidar()`**: Reads the RPLiDAR C1 (`UART0 @ 460800`) and bins measurements into **4 directions** (`Front / Left / Right / Back`).
+
+2. **`updateUltrasonic()`**: Every `35 ms`, reads one of the 3 HC-SR04 sensors in turn using `pulseIn(..., 10000)` combined with a **3-sample median filter (Median-3)** to suppress spike noise.
+
 3. **`updateAvoidance()`**:
-   - Quy đổi LiDAR từ tâm xe ra mép cản (`16 / 12 / 9 / 8 cm`), rồi gộp bằng `min(Siêu âm, LiDAR)`.
-   - Tránh vật cản bằng `if / else`:
-     - Trước `< 20 cm`: lùi ngắn (nếu sau trống) hoặc xoay về bên rộng hơn.
-     - Trước `< 50 cm`: trượt ngang Mecanum nếu bên rộng hơn thoáng (`> 35 cm`), ngược lại xoay tại chỗ.
-     - Sát tường trái/phải `< 18 cm`: trượt nhẹ ra xa tường.
-     - Đường thoáng: tiến thẳng (`F`).
-
----
-
-## 3. Nạp code
-
-```bash
-# Nạp cho Arduino Uno (giữ xe đứng yên ~1s sau khi cấp nguồn để cân bằng Gyro)
-pio run -e uno -t upload
-
-# Nạp cho FireBeetle 2 ESP32-C6
-pio run -e firebeetle2_esp32c6 -t upload
-```
+   - Converts LiDAR distances from the robot center to the chassis bumper/edges (`16 / 12 / 9 / 8 cm`), then fuses sensors via `min(Ultrasonic, LiDAR)`.
+   - Performs obstacle avoidance using `if / else` logic:
+     - Front `< 20 cm`: back up briefly (if rear is clear) or rotate toward the wider side.
+     - Front `< 50 cm`: Mecanum strafe if the wider side is clear (`> 35 cm`), otherwise rotate in place.
+     - Close to left/right wall `< 18 cm`: gently strafe away from the wall.
+     - Clear path: move straight forward (`F`).
