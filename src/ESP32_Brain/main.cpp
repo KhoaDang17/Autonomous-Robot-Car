@@ -1,274 +1,297 @@
+// ============================================================================
+// src/ESP32_Brain/main.cpp - Bộ não ESP32-C6 (Chạy Tự Hành Thuần)
+// ============================================================================
+// Luồng chạy tuần tự trong loop():
+//   1. updateLidar()      : Đọc RPLiDAR C1 (UART0) -> gom thành 4 hướng.
+//   2. updateUltrasonic() : Mỗi 35 ms đọc lần lượt 1 siêu âm + lọc trung vị 3 mẫu.
+//   3. updateAvoidance()  : Mỗi 50 ms gộp Siêu âm + LiDAR bằng min(),
+//                           dùng if/else chọn hướng và gửi lệnh xuống Uno.
+// ============================================================================
+
 #include <Arduino.h>
-#include <stdio.h>
-#include <string.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
+#include "Config.h"
 
-#include "ESP32PinConfig.h"
-#include "RobotProtocol.h"
-#include "UltrasonicSensor.h"
-#include "LidarSensor.h"
-#include "ArduinoLink.h"
-#include "NavigationLogic.h"
+// ----------------------------------------------------------------------------
+// BIẾN DỮ LIỆU CẢM BIẾN (ĐƠN VỊ: CM)
+// ----------------------------------------------------------------------------
+// 3 cảm biến siêu âm phía trước (Trái -60°, Giữa 0°, Phải +60°)
+static float usLeft   = 200.0f;
+static float usCenter = 200.0f;
+static float usRight  = 200.0f;
 
-// ============================================================================
-// SHARED INTER-TASK STATE (SINGLE-CORE ESP32-C6, SPINLOCK PROTECTED)
-// ============================================================================
-struct SharedTelemetry {
-    NavDebugSnapshot nav;
-    ArduinoTelemetry drv;
-    bool             ready;
+// 4 vùng khoảng cách từ RPLiDAR C1 (tính từ tâm LiDAR)
+static float lidarFront = 400.0f;
+static float lidarLeft  = 400.0f;
+static float lidarRight = 400.0f;
+static float lidarRear  = 400.0f;
+static bool  lidarOk    = false;
+
+// Biến tạm tích lũy cho vòng quét LiDAR hiện tại
+static float         workFront   = 400.0f;
+static float         workLeft    = 400.0f;
+static float         workRight   = 400.0f;
+static float         workRear    = 400.0f;
+static int           workPoints  = 0;
+static uint8_t       lidarPkt[5];
+static uint8_t       lidarPktLen = 0;
+static unsigned long lastLidarMs = 0;
+
+// Trạng thái lệnh đang gửi xuống Arduino Uno
+static const char*   currentCmd        = "S";
+static int           currentPwm        = 0;
+static unsigned long holdActionUntilMs = 0;  // Giữ nhịp lùi/xoay ngắn cho mượt
+
+// ----------------------------------------------------------------------------
+// 1. GỬI LỆNH XUỐNG ARDUINO UNO (UART1: RX=4, TX=5 @ 19200)
+// ----------------------------------------------------------------------------
+static void sendUnoCmd(const char* cmd, int pwm = 0) {
+    currentCmd = cmd;
+    currentPwm = pwm;
+
+    if (pwm > 0) {
+        Serial1.print(cmd);
+        Serial1.print(',');
+        Serial1.println(pwm);
+    } else {
+        Serial1.println(cmd);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. ĐỌC 3 CẢM BIẾN SIÊU ÂM HC-SR04 (MỖI 35 MS ĐỌC 1 CON + LỌC TRUNG VỊ 3 MẪU)
+// ----------------------------------------------------------------------------
+// Lọc trung vị 3 số (Median-3): sắp xếp 3 số rồi lấy số ở GIỮA để loại nhiễu đột biến
+static float median3(float a, float b, float c) {
+    if (a > b) { float t = a; a = b; b = t; }
+    if (b > c) { float t = b; b = c; c = t; }
+    if (a > b) { float t = a; a = b; b = t; }
+    return b;
+}
+
+// Lưu 3 lần đo gần nhất của từng cảm biến (0 = Trái, 1 = Giữa, 2 = Phải)
+static float   usHist[3][3] = {
+    {200.0f, 200.0f, 200.0f},
+    {200.0f, 200.0f, 200.0f},
+    {200.0f, 200.0f, 200.0f}
 };
+static uint8_t usHistIdx[3] = {0, 0, 0};
 
-enum UserCmdFlag : uint8_t {
-    UCMD_NONE          = 0,
-    UCMD_TOGGLE_PAUSE  = 1 << 0,
-    UCMD_FORCE_STOP    = 1 << 1,
-    UCMD_FORCE_GO      = 1 << 2,
-    UCMD_ZERO_YAW      = 1 << 3,
-    UCMD_TOGGLE_LIDAR  = 1 << 4
-};
-
-static portMUX_TYPE    shared_mux      = portMUX_INITIALIZER_UNLOCKED;
-static SharedTelemetry shared_telem;
-static uint8_t         pending_ucmds   = UCMD_NONE;
-static bool            print_radar_req = false;
-
-static void queueUserCmd(uint8_t flag) {
-    portENTER_CRITICAL(&shared_mux);
-    pending_ucmds |= flag;
-    portEXIT_CRITICAL(&shared_mux);
+static float filterUltrasonic(uint8_t idx, float newVal) {
+    usHist[idx][usHistIdx[idx]] = newVal;
+    usHistIdx[idx] = (usHistIdx[idx] + 1) % 3;
+    return median3(usHist[idx][0], usHist[idx][1], usHist[idx][2]);
 }
 
-static uint8_t consumeUserCmds() {
-    portENTER_CRITICAL(&shared_mux);
-    uint8_t flags = pending_ucmds;
-    pending_ucmds = UCMD_NONE;
-    portEXIT_CRITICAL(&shared_mux);
-    return flags;
+static float pingUltrasonicCm(int trigPin, int echoPin) {
+    digitalWrite(trigPin, LOW);
+    delayMicroseconds(2);
+    digitalWrite(trigPin, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trigPin, LOW);
+
+    // Timeout 10.000 us (~170 cm): đủ tầm né vật cản và không làm tràn bộ đệm LiDAR
+    unsigned long dur = pulseIn(echoPin, HIGH, 10000UL);
+    if (dur == 0) return 200.0f;
+
+    float cm = (float)dur * 0.0343f * 0.5f;
+    return (cm < 2.0f) ? 200.0f : cm;
 }
 
-// ============================================================================
-// TASK 1 (HIGHEST PRIORITY): RPLIDAR C1 UART0 STREAM PARSER (460800 BPS)
-// ============================================================================
-static void lidarTask(void* /*param*/) {
-    constexpr uint8_t MAX_BURSTS_BEFORE_YIELD = 4;
+static void updateUltrasonic() {
+    static unsigned long lastPingMs = 0;
+    static uint8_t       sensorIdx  = 0;
 
-    for (;;) {
-        uint8_t bursts = 0;
-        while (pollLidarSensor() && bursts < MAX_BURSTS_BEFORE_YIELD) {
-            bursts++;
-        }
-        // 2 ms yield (~92 bytes at 460800 bps vs 4096-byte RX ring buffer)
-        // keeps UART0 overflow-free while giving ample CPU to control & telemetry.
-        vTaskDelay(pdMS_TO_TICKS(2));
+    if (millis() - lastPingMs < 35UL) return;
+    lastPingMs = millis();
+
+    if (sensorIdx == 0) {
+        usLeft   = filterUltrasonic(0, pingUltrasonicCm(US_LEFT_TRIG, US_LEFT_ECHO));
+    } else if (sensorIdx == 1) {
+        usCenter = filterUltrasonic(1, pingUltrasonicCm(US_CENTER_TRIG, US_CENTER_ECHO));
+    } else {
+        usRight  = filterUltrasonic(2, pingUltrasonicCm(US_RIGHT_TRIG, US_RIGHT_ECHO));
     }
+    sensorIdx = (sensorIdx + 1) % 3;
 }
 
-// ============================================================================
-// TASK 2 (MEDIUM PRIORITY, 100 HZ): ULTRASONIC ISR + FUSION + VFH-LITE + UNO
-// ============================================================================
-static void controlTask(void* /*param*/) {
-    TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t period_ticks = pdMS_TO_TICKS(CONTROL_TASK_PERIOD_MS);
+// ----------------------------------------------------------------------------
+// 3. ĐỌC RPLIDAR C1 (UART0 @ 460800) -> GOM VỀ 4 HƯỚNG (TRƯỚC/TRÁI/PHẢI/SAU)
+// ----------------------------------------------------------------------------
+static void startLidarScan() {
+    uint8_t cmdStop[2] = {0xA5, 0x25};
+    uint8_t cmdScan[2] = {0xA5, 0x20};
 
-    // Static struct keeps large 72-sector scan off the task stack
-    static PerceptionInput perception;
+    Serial0.write(cmdStop, 2);
+    Serial0.flush();
+    delay(20);
+    while (Serial0.available() > 0) Serial0.read();
 
-    for (;;) {
-        // 1. Apply any USB debug command flags safely inside the single owner of Serial1/Nav
-        uint8_t cmds = consumeUserCmds();
-        if (cmds & UCMD_FORCE_STOP) {
-            setNavigationPaused(true);
-        } else if (cmds & UCMD_FORCE_GO) {
-            setNavigationPaused(false);
-        } else if (cmds & UCMD_TOGGLE_PAUSE) {
-            setNavigationPaused(!isNavigationPaused());
-        }
-        if (cmds & UCMD_ZERO_YAW) {
-            sendZeroYawCmd();
-        }
-        if (cmds & UCMD_TOGGLE_LIDAR) {
-            setLidarFusionEnabled(!isLidarFusionEnabled());
-        }
-
-        // 2. Non-blocking round-robin HC-SR04 ISR scheduler (ZERO pulseIn)
-        updateUltrasonicSensors();
-
-        // 3. Drain non-blocking telemetry from Arduino Uno (Serial1)
-        pollArduinoLink();
-
-        // 4. Snapshot latest sensors (ultrasonic + double-buffered 72-sector LiDAR)
-        perception.us = getUltrasonicData();
-        getLidarScanSnapshot(perception.lidar);
-
-        // 5. Run Conservative Minimum Fusion + VFH-lite obstacle avoidance
-        NavDebugSnapshot nav = updateNavigation(perception);
-        ArduinoTelemetry drv = getArduinoTelemetry();
-
-        // 6. Publish snapshot for low-priority 10 Hz telemetryTask
-        portENTER_CRITICAL(&shared_mux);
-        shared_telem.nav   = nav;
-        shared_telem.drv   = drv;
-        shared_telem.ready = true;
-        portEXIT_CRITICAL(&shared_mux);
-
-        vTaskDelayUntil(&last_wake, period_ticks);
-    }
+    Serial0.write(cmdScan, 2);
+    Serial0.flush();
+    lidarPktLen = 0;
+    workPoints  = 0;
 }
 
-// ============================================================================
-// TASK 3 (LOWEST PRIORITY, 10 HZ): USB-CDC TELEMETRY & INTERACTIVE DEBUG KEYS
-// ============================================================================
-static void handleUsbDebugCommands() {
-    while (Serial.available() > 0) {
-        char ch = static_cast<char>(Serial.read());
-        if (ch == 'p' || ch == 'P') {
-            queueUserCmd(UCMD_TOGGLE_PAUSE);
-            Serial.println("[CMD] Toggle Pause/Resume requested.");
-        } else if (ch == 's' || ch == 'S') {
-            queueUserCmd(UCMD_FORCE_STOP);
-            Serial.println("[CMD] EMERGENCY STOP & PAUSED.");
-        } else if (ch == 'g' || ch == 'G') {
-            queueUserCmd(UCMD_FORCE_GO);
-            Serial.println("[CMD] GO / RESUMED.");
-        } else if (ch == 'z' || ch == 'Z') {
-            queueUserCmd(UCMD_ZERO_YAW);
-            Serial.println("[CMD] Requested Arduino IMU Yaw zero.");
-        } else if (ch == 'l' || ch == 'L') {
-            queueUserCmd(UCMD_TOGGLE_LIDAR);
-            Serial.println("[CMD] Toggled RPLiDAR C1 sensor fusion (Multisensor <-> US-Only).");
-        } else if (ch == 'r' || ch == 'R') {
-            print_radar_req = true;
+static void updateLidar() {
+    while (Serial0.available() > 0) {
+        uint8_t b = (uint8_t)Serial0.read();
+        lidarPkt[lidarPktLen++] = b;
+
+        if (lidarPktLen < 5) continue;
+
+        // Kiểm tra 3 bit đồng bộ của gói 5 byte RPLiDAR: S != !S và C == 1
+        bool s  = (lidarPkt[0] & 0x01) != 0;
+        bool ns = (lidarPkt[0] & 0x02) != 0;
+        bool c  = (lidarPkt[1] & 0x01) != 0;
+
+        if ((s == ns) || !c) {
+            memmove(lidarPkt, lidarPkt + 1, 4);
+            lidarPktLen = 4;
+            continue;
         }
-    }
-}
 
-static void printPolarRadarStrip() {
-    static float sec_mm[LIDAR_NUM_SECTORS];
-    static char  bar[LIDAR_NUM_SECTORS + 1];
-    getLastFusedSectorsMm(sec_mm);
-
-    // Compact 72-char polar bar (LiDAR-center distances): idx 0 = -180 deg, idx 36 = 0 deg (front)
-    // Legend: '#' < D_STOP (36cm / 20cm bumper), '!' < 65cm, ':' < D_AVOID (96cm), '.' clear
-    for (int i = 0; i < LIDAR_NUM_SECTORS; i++) {
-        float d = sec_mm[i];
-        if (d < D_STOP_MM)       bar[i] = '#';
-        else if (d < 650.0f)     bar[i] = '!';
-        else if (d < D_AVOID_MM) bar[i] = ':';
-        else                     bar[i] = '.';
-    }
-    bar[LIDAR_NUM_SECTORS] = '\0';
-
-    Serial.println("[RADAR -180..0..+175 deg] (#<36cm !<65cm :<96cm .clear | LiDAR center)");
-    Serial.print("  ");
-    Serial.println(bar);
-    Serial.println("  ^                 ^                 ^                 ^");
-    Serial.println(" -180              -90                0                +90");
-}
-
-static void telemetryTask(void* /*param*/) {
-    TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t period_ticks = pdMS_TO_TICKS(TELEMETRY_TASK_PERIOD_MS);
-    static char line[224];
-
-    for (;;) {
-        handleUsbDebugCommands();
-
-        // Guard against USB-CDC blocking if PC Serial Monitor is not connected
-        if (Serial.availableForWrite() >= 96) {
-            if (print_radar_req) {
-                print_radar_req = false;
-                printPolarRadarStrip();
+        // Bắt đầu vòng 360° mới -> chốt khoảng cách nhỏ nhất của 4 hướng
+        if (s) {
+            if (workPoints >= 20) {
+                lidarFront  = workFront;
+                lidarLeft   = workLeft;
+                lidarRight  = workRight;
+                lidarRear   = workRear;
+                lidarOk     = true;
+                lastLidarMs = millis();
             }
-
-            SharedTelemetry snap;
-            portENTER_CRITICAL(&shared_mux);
-            snap = shared_telem;
-            portEXIT_CRITICAL(&shared_mux);
-
-            if (snap.ready) {
-                LidarDiagnostics ld = getLidarDiagnostics();
-                const NavDebugSnapshot& nav = snap.nav;
-                const ArduinoTelemetry& drv = snap.drv;
-
-                int n = 0;
-                if (nav.state == NAV_ROTATING) {
-                    n = snprintf(
-                        line, sizeof(line),
-                        "[%-9s] F=%.0f L=%.0f R=%.0f B=%.0fcm | US(%.0f,%.0f,%.0f)%s | "
-                        "LiDAR=%s(%.1fHz,%up,rs=%lu)%s | Gap=%.0f | Uno=%s(%c,Y=%.1f) | ROT=%.0f",
-                        navStateToString(nav.state),
-                        nav.eff_center_cm, nav.eff_left_cm, nav.eff_right_cm, nav.eff_rear_cm,
-                        nav.us_left_cm, nav.us_center_cm, nav.us_right_cm,
-                        nav.us_emergency ? "!EMERG" : "",
-                        lidarStateToString(ld.state), ld.scan_hz,
-                        static_cast<unsigned>(ld.last_valid_points),
-                        static_cast<unsigned long>(ld.resync_count),
-                        nav.lidar_used ? "[ON]" : "[OFF]",
-                        nav.target_gap_deg,
-                        drv.link_alive ? "OK" : "NO", drv.driver_mode, drv.yaw_deg,
-                        nav.cmd_rot_deg
-                    );
-                } else {
-                    n = snprintf(
-                        line, sizeof(line),
-                        "[%-9s] F=%.0f L=%.0f R=%.0f B=%.0fcm | US(%.0f,%.0f,%.0f)%s | "
-                        "LiDAR=%s(%.1fHz,%up,rs=%lu)%s | Gap=%.0f | Uno=%s(%c,Y=%.1f) | V=(%d,%d,%d)",
-                        navStateToString(nav.state),
-                        nav.eff_center_cm, nav.eff_left_cm, nav.eff_right_cm, nav.eff_rear_cm,
-                        nav.us_left_cm, nav.us_center_cm, nav.us_right_cm,
-                        nav.us_emergency ? "!EMERG" : "",
-                        lidarStateToString(ld.state), ld.scan_hz,
-                        static_cast<unsigned>(ld.last_valid_points),
-                        static_cast<unsigned long>(ld.resync_count),
-                        nav.lidar_used ? "[ON]" : "[OFF]",
-                        nav.target_gap_deg,
-                        drv.link_alive ? "OK" : "NO", drv.driver_mode, drv.yaw_deg,
-                        nav.cmd_vx, nav.cmd_vy, nav.cmd_omega
-                    );
-                }
-
-                if (n > 0) {
-                    Serial.println(line);
-                }
-            }
+            workFront  = 400.0f;
+            workLeft   = 400.0f;
+            workRight  = 400.0f;
+            workRear   = 400.0f;
+            workPoints = 0;
         }
 
-        vTaskDelayUntil(&last_wake, period_ticks);
+        // Giải mã chất lượng tia, góc (độ) và khoảng cách (cm)
+        uint8_t  quality = lidarPkt[0] >> 2;
+        uint16_t angleQ6 = ((uint16_t)lidarPkt[2] << 7) | (lidarPkt[1] >> 1);
+        uint16_t distQ2  = ((uint16_t)lidarPkt[4] << 8) | lidarPkt[3];
+        float    distCm  = (float)distQ2 * 0.025f;
+
+        if (quality >= 8 && distCm >= 6.0f && distCm <= 400.0f) {
+            // Đổi góc về [-180°, +180°): 0° = Trước, âm = Trái, dương = Phải
+            float deg = (float)angleQ6 / 64.0f + LIDAR_ANGLE_OFFSET;
+            while (deg >= 360.0f) deg -= 360.0f;
+            while (deg < 0.0f)    deg += 360.0f;
+            if (deg >= 180.0f)    deg -= 360.0f;
+
+            if (deg >= -35.0f && deg <= 35.0f) {
+                if (distCm < workFront) workFront = distCm;
+            } else if (deg >= -120.0f && deg < -35.0f) {
+                if (distCm < workLeft)  workLeft  = distCm;
+            } else if (deg > 35.0f && deg <= 120.0f) {
+                if (distCm < workRight) workRight = distCm;
+            } else {
+                if (distCm < workRear)  workRear  = distCm;
+            }
+            workPoints++;
+        }
+
+        lidarPktLen = 0;
+    }
+
+    // Tự khởi động lại LiDAR nếu quá 2 giây không có dữ liệu
+    static unsigned long lastRestartMs = 0;
+    if (millis() - lastLidarMs > 2000UL) {
+        lidarOk = false;
+        if (millis() - lastRestartMs > 3000UL) {
+            lastRestartMs = millis();
+            startLidarScan();
+        }
     }
 }
 
-// ============================================================================
-// ARDUINO SETUP & LOOP (ESP32-C6 SINGLE-CORE: xTaskCreate() ONLY)
-// ============================================================================
+// ----------------------------------------------------------------------------
+// 4. HỢP NHẤT CẢM BIẾN & TRÁNH VẬT CẢN IF / ELSE (20 HZ)
+// ----------------------------------------------------------------------------
+static void updateAvoidance() {
+    static unsigned long lastNavMs = 0;
+    unsigned long now = millis();
+    if (now - lastNavMs < 50UL) return;
+    lastNavMs = now;
+
+    // Quy đổi khoảng cách LiDAR từ tâm xe ra mép cản xe (cm)
+    float lFront = max(0.0f, lidarFront - LIDAR_OFFSET_FRONT_CM);
+    float lLeft  = max(0.0f, lidarLeft  - LIDAR_OFFSET_LEFT_CM);
+    float lRight = max(0.0f, lidarRight - LIDAR_OFFSET_RIGHT_CM);
+    float lRear  = max(0.0f, lidarRear  - LIDAR_OFFSET_REAR_CM);
+
+    // Gộp dữ liệu: lấy khoảng cách NHỎ HƠN giữa Siêu âm và LiDAR
+    float frontDist = lidarOk ? min(usCenter, lFront) : usCenter;
+    float leftDist  = lidarOk ? min(usLeft,   lLeft)  : usLeft;
+    float rightDist = lidarOk ? min(usRight,  lRight) : usRight;
+    float rearDist  = lidarOk ? lRear                 : 200.0f;
+
+    // Giữ nốt nhịp lùi/xoay ngắn (350 ms) để xe không bị giật
+    if (now < holdActionUntilMs) {
+        sendUnoCmd(currentCmd, currentPwm);
+        return;
+    }
+
+    if (frontDist < DIST_DANGER_CM) {
+        // 1. Quá sát phía trước (< 20 cm): lùi nhẹ nếu sau thoáng, không thì xoay ngay
+        if (rearDist > DIST_REAR_SAFE_CM) {
+            holdActionUntilMs = now + 350UL;
+            sendUnoCmd("B", SPEED_BACK);
+        } else if (leftDist >= rightDist) {
+            holdActionUntilMs = now + 350UL;
+            sendUnoCmd("TL", SPEED_TURN);
+        } else {
+            holdActionUntilMs = now + 350UL;
+            sendUnoCmd("TR", SPEED_TURN);
+        }
+    } else if (frontDist < DIST_AVOID_CM) {
+        // 2. Có vật cản phía trước (< 50 cm): né về phía rộng hơn
+        bool  leftIsWider = (leftDist >= rightDist);
+        float widerDist   = leftIsWider ? leftDist : rightDist;
+
+        if (widerDist > 35.0f) {
+            sendUnoCmd(leftIsWider ? "L" : "R", SPEED_STRAFE);
+        } else {
+            holdActionUntilMs = now + 350UL;
+            sendUnoCmd(leftIsWider ? "TL" : "TR", SPEED_TURN);
+        }
+    } else if (leftDist < DIST_SIDE_CM && rightDist > 25.0f) {
+        // 3. Quá sát tường trái -> trượt nhẹ sang phải
+        sendUnoCmd("R", SPEED_STRAFE);
+    } else if (rightDist < DIST_SIDE_CM && leftDist > 25.0f) {
+        // 4. Quá sát tường phải -> trượt nhẹ sang trái
+        sendUnoCmd("L", SPEED_STRAFE);
+    } else {
+        // 5. Đường thoáng -> chạy thẳng
+        sendUnoCmd("F", SPEED_FORWARD);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. SETUP & LOOP CHÍNH
+// ----------------------------------------------------------------------------
 void setup() {
-    Serial.begin(DEBUG_SERIAL_BAUD);
-    delay(400);
+    // Cấu hình chân 3 cảm biến siêu âm
+    pinMode(US_LEFT_TRIG,   OUTPUT); pinMode(US_LEFT_ECHO,   INPUT);
+    pinMode(US_CENTER_TRIG, OUTPUT); pinMode(US_CENTER_ECHO, INPUT);
+    pinMode(US_RIGHT_TRIG,  OUTPUT); pinMode(US_RIGHT_ECHO,  INPUT);
 
-    Serial.println("====================================================================");
-    Serial.println("  FireBeetle 2 ESP32-C6 Brain: RPLiDAR C1 + 3x ISR HC-SR04 VFH-lite ");
-    Serial.println("====================================================================");
-    Serial.println("MCU           : ESP32-C6 Single-Core RISC-V 160 MHz (xTaskCreate)");
-    Serial.println("RPLiDAR UART0 : RX=GPIO17 (Yellow TX) | TX=GPIO16 (Green RX) @ 460800");
-    Serial.println("Arduino UART1 : RX=GPIO4  (Uno D4 TX) | TX=GPIO5  (Uno D7 RX) @ 19200");
-    Serial.println("Ultrasonics   : L=(3,2) -60deg | C=(18,6) 0deg | R=(19,20) +60deg (ISR)");
-    Serial.println("USB Keys      : [p]=Pause [s]=Stop [g]=Go [z]=ZeroYaw [l]=LiDAR On/Off [r]=Radar");
+    // Mở UART1 gửi lệnh xuống Arduino Uno
+    Serial1.begin(LINK_BAUD, SERIAL_8N1, ESP_LINK_RX_PIN, ESP_LINK_TX_PIN);
 
-    memset(&shared_telem, 0, sizeof(shared_telem));
+    // Mở UART0 nhận dữ liệu RPLiDAR C1 (bộ đệm 4096 byte chống tràn)
+    Serial0.setRxBufferSize(4096);
+    Serial0.begin(LIDAR_BAUD, SERIAL_8N1, LIDAR_RX_PIN, LIDAR_TX_PIN);
+    startLidarScan();
+    lastLidarMs = millis();
 
-    initUltrasonicSensors();
-    initArduinoLink();
-    initLidarSensor();
-    initNavigation();
-
-    // Launch FreeRTOS tasks strictly with xTaskCreate() (ESP32-C6 has no Core 1)
-    xTaskCreate(lidarTask,     "LidarTask",     TASK_STACK_LIDAR,     nullptr, TASK_PRIO_LIDAR,     nullptr);
-    xTaskCreate(controlTask,   "ControlTask",   TASK_STACK_CONTROL,   nullptr, TASK_PRIO_CONTROL,   nullptr);
-    xTaskCreate(telemetryTask, "TelemetryTask", TASK_STACK_TELEMETRY, nullptr, TASK_PRIO_TELEMETRY, nullptr);
+    // Chờ 1.5s cho Arduino Uno cân bằng Gyro xong rồi mới bắt đầu chạy
+    delay(1500);
 }
 
 void loop() {
-    // All work runs in dedicated FreeRTOS tasks; remove default loopTask to free RAM.
-    vTaskDelete(nullptr);
+    updateLidar();       // 1. Đọc LiDAR 360° -> 4 hướng
+    updateUltrasonic();  // 2. Đọc lần lượt 1 siêu âm mỗi 35 ms (có lọc trung vị)
+    updateAvoidance();   // 3. Gộp cảm biến & gửi lệnh lái mỗi 50 ms
 }
